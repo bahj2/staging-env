@@ -141,3 +141,13 @@ credentials.json
 *.pem
 *.key
 .credentials
+
+# Local media / scratch (never commit)
+.ref/
+.ct/
+.ct2/
+.vp/
+*.mp4
+*.mkv
+*.mov
+*.wav
