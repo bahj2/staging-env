@@ -219,3 +219,9 @@ Build a video/audio dubbing platform with AI transcription, translation, TTS voi
 - [x] App-wide Khmer font fix: index.css @font-face per-weight (100..900) for Outfit/IBM Plex Sans/Manrope/JetBrains Mono → Noto Sans Khmer woff2 with Khmer unicode-range (single '100 900' face is NOT picked by Chrome).
 - [x] Tested: iteration_16 (14/14 backend + all UI flows) + fixes verified. Library emptied of test voices.
 - [!] User's Colab went offline ~05:53 (ngrok 404) → GPU gate shows; user must re-run notebook.
+
+### Session 2026-12-10 (Desktop removed — user: "delete desktop, not using"):
+- [x] User confirmed: remove EVERYTHING desktop-only + client-owned Gemini key mode.
+- [x] Deleted /app/desktop (Electron main/preload/license.js/splash, build scripts & Windows guides, desktop voxcpm-server) and frontend DesktopSetupModal.jsx; Dashboard: removed isDesktop/electronAPI auto-open + "API Keys" button + Key icon.
+- [x] Backend: removed GEMINI_API_KEY/GEMINI_DIRECT_MODEL/DirectGeminiChat; make_llm_chat() now always Emergent LlmChat (EMERGENT_LLM_KEY). Removed License System endpoints (/api/license/check|activate|generate → 404). Mongo `licenses` collection left untouched (not dropped). google-genai kept (Gemini TTS uses it).
+- [x] Verified: backend up, KM translation 200, frontend compiles, no desktop refs left. NOTE: earlier PRD lines about desktop .exe are now OBSOLETE.

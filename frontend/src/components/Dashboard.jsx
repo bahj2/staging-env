@@ -5,12 +5,11 @@ import { toast } from "sonner";
 import { AnimatePresence, motion } from "framer-motion";
 import {
   Plus, Spinner, VideoCamera, FilmStrip, Trash,
-  CopySimple, PencilSimple, SignOut, MicrophoneStage, Calendar, Clock, Wrench, GraphicsCard, Key, Books
+  CopySimple, PencilSimple, SignOut, MicrophoneStage, Calendar, Clock, Wrench, GraphicsCard, Books
 } from "@phosphor-icons/react";
 import { useAuth, ThemeToggle } from "./AuthContext";
 import { API } from "./constants";
 import GpuSettingsModal from "./GpuSettingsModal";
-import DesktopSetupModal, { isDesktop } from "./DesktopSetupModal";
 
 // Step progress dots
 const StepDots = ({ status, isDark }) => {
@@ -33,16 +32,6 @@ const Dashboard = () => {
   const [projects, setProjects] = useState([]);
   const [loading, setLoading] = useState(true);
   const [gpuOpen, setGpuOpen] = useState(false);
-  const [setupOpen, setSetupOpen] = useState(false);
-
-  // Desktop .exe first-run: if the client hasn't entered their own Gemini API
-  // key yet, open the setup modal automatically.
-  useEffect(() => {
-    if (!isDesktop()) return;
-    window.electronAPI.getSettings().then((s) => {
-      if (!s?.geminiKey) setSetupOpen(true);
-    }).catch(() => {});
-  }, []);
 
   const fetchProjects = useCallback(async () => {
     try { const r = await axios.get(`${API}/projects`, { headers: { Authorization: `Bearer ${token}` } }); setProjects(r.data); }
@@ -121,12 +110,6 @@ const Dashboard = () => {
           </div>
           <div className="flex items-center gap-3">
             <ThemeToggle />
-            {isDesktop() && (
-              <button onClick={() => setSetupOpen(true)} data-testid="api-keys-btn"
-                className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors flex items-center gap-1.5 ${d?'text-amber-400 hover:text-amber-300':'text-amber-600 hover:text-amber-700'}`}>
-                <Key className="w-3.5 h-3.5" weight="duotone" /> API Keys
-              </button>
-            )}
             <button onClick={() => setGpuOpen(true)} data-testid="gpu-settings-btn"
               className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors flex items-center gap-1.5 ${d?'text-sky-400 hover:text-sky-300':'text-sky-600 hover:text-sky-700'}`}>
               <GraphicsCard className="w-3.5 h-3.5" weight="duotone" /> My GPU
@@ -222,7 +205,6 @@ const Dashboard = () => {
         )}
       </main>
       <GpuSettingsModal open={gpuOpen} onClose={() => setGpuOpen(false)} />
-      <DesktopSetupModal open={setupOpen} onClose={() => setSetupOpen(false)} />
     </motion.div>
   </AnimatePresence>
   );

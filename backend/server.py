@@ -145,61 +145,11 @@ queue_status = {}  # project_id -> {"position": int, "status": str, "step": str,
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
 
-# ── Client-owned Gemini key (desktop .exe / self-hosted mode) ──────────────────
-# When GEMINI_API_KEY is set (the desktop app passes the CLIENT's own Google AI
-# Studio key), ALL LLM calls go DIRECTLY to the Gemini API — the client pays
-# Google themselves and no Emergent universal key is needed. Claude/anthropic
-# model requests are transparently rerouted to Gemini (client only owns a
-# Gemini key). When GEMINI_API_KEY is absent (hosted/preview), behavior is
-# UNCHANGED: emergentintegrations LlmChat with EMERGENT_LLM_KEY.
-GEMINI_API_KEY = (os.environ.get('GEMINI_API_KEY') or '').strip()
-GEMINI_DIRECT_MODEL = os.environ.get('GEMINI_DIRECT_MODEL', 'gemini-3.1-pro-preview')
-
-
-class DirectGeminiChat:
-    """Drop-in replacement for emergentintegrations LlmChat (same .with_model /
-    .send_message interface) that calls the Google Gemini API directly with the
-    client's own GEMINI_API_KEY via the google-genai SDK."""
-
-    def __init__(self, api_key: str = None, session_id: str = None, system_message: str = ""):
-        self.system_message = system_message or ""
-        self.model = GEMINI_DIRECT_MODEL
-
-    def with_model(self, provider: str, model: str):
-        if provider == "gemini" and model:
-            # Direct Gemini API accepts the same names (e.g. "gemini-3.1-pro-preview")
-            self.model = model
-        else:
-            # anthropic/openai request but client only has a Gemini key → reroute
-            self.model = GEMINI_DIRECT_MODEL
-        return self
-
-    async def send_message(self, message) -> str:
-        from google import genai as _genai
-        from google.genai import types as _genai_types
-        text = getattr(message, "text", None) or str(message)
-        client = _genai.Client(api_key=GEMINI_API_KEY)
-        cfg = _genai_types.GenerateContentConfig(system_instruction=self.system_message) if self.system_message else None
-        try:
-            resp = await client.aio.models.generate_content(model=self.model, contents=text, config=cfg)
-        except Exception as e:
-            if self.model != "gemini-3.5-flash":
-                logger.warning(f"Direct Gemini model '{self.model}' failed ({str(e)[:120]}) — retrying with gemini-3.5-flash")
-                resp = await client.aio.models.generate_content(model="gemini-3.5-flash", contents=text, config=cfg)
-            else:
-                raise
-        return resp.text or ""
-
-
 def make_llm_chat(api_key=None, session_id=None, system_message=""):
-    """Factory used at every LLM call site. Priority:
-    1) client's own Gemini key (GEMINI_API_KEY env, desktop mode) → DirectGeminiChat
-    2) Emergent universal key → emergentintegrations LlmChat (hosted default)."""
-    if GEMINI_API_KEY:
-        return DirectGeminiChat(api_key=api_key, session_id=session_id, system_message=system_message)
+    """Factory used at every LLM call site — Emergent universal key via
+    emergentintegrations LlmChat."""
     from emergentintegrations.llm.chat import LlmChat as _EmergentLlmChat
     return _EmergentLlmChat(api_key=api_key or EMERGENT_LLM_KEY, session_id=session_id, system_message=system_message)
-
 
 if HF_TOKEN:
     # Make sure all huggingface_hub-based libraries (transformers, speechbrain,
@@ -7870,52 +7820,6 @@ async def tool_extract_voice(file: UploadFile = File(...), authorization: str = 
     return {"download_url": f"/api/tools/download/{out_name}"}
 
 
-
-# ===== License System (for Desktop .exe) =====
-class LicenseCheckReq(BaseModel):
-    license_key: str
-    machine_id: str
-
-class LicenseActivateReq(BaseModel):
-    license_key: str
-    machine_id: str
-
-@api_router.post("/license/check")
-async def check_license(req: LicenseCheckReq):
-    lic = await db.licenses.find_one({"key": req.license_key}, {"_id": 0})
-    if not lic:
-        raise HTTPException(status_code=404, detail="Invalid license key")
-    if lic.get("machine_id") and lic["machine_id"] != req.machine_id:
-        raise HTTPException(status_code=403, detail="License is tied to another machine")
-    if lic.get("expiry"):
-        expiry = datetime.fromisoformat(lic["expiry"])
-        if expiry < datetime.now(timezone.utc):
-            raise HTTPException(status_code=403, detail="License expired")
-    return {"valid": True, "plan": lic.get("plan", "pro"), "expiry": lic.get("expiry")}
-
-@api_router.post("/license/activate")
-async def activate_license(req: LicenseActivateReq):
-    lic = await db.licenses.find_one({"key": req.license_key}, {"_id": 0})
-    if not lic:
-        raise HTTPException(status_code=404, detail="Invalid license key")
-    if lic.get("machine_id") and lic["machine_id"] != req.machine_id:
-        raise HTTPException(status_code=403, detail="License already used on another machine")
-    await db.licenses.update_one(
-        {"key": req.license_key},
-        {"$set": {"machine_id": req.machine_id, "activated_at": datetime.now(timezone.utc).isoformat()}}
-    )
-    return {"success": True, "plan": lic.get("plan", "pro"), "expiry": lic.get("expiry")}
-
-@api_router.post("/license/generate")
-async def generate_license(authorization: str = Header(None)):
-    user = await get_current_user(authorization)
-    if user.email != "test@voxidub.com":
-        raise HTTPException(status_code=403, detail="Admin only")
-    from datetime import timedelta
-    key = f"VXD-{uuid.uuid4().hex[:4].upper()}-{uuid.uuid4().hex[:4].upper()}-{uuid.uuid4().hex[:4].upper()}"
-    expiry = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
-    await db.licenses.insert_one({"key": key, "plan": "pro", "expiry": expiry, "machine_id": None, "created_at": datetime.now(timezone.utc).isoformat()})
-    return {"key": key, "expiry": expiry}
 
 app.include_router(api_router)
 app.add_middleware(CORSMiddleware, allow_credentials=True, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
