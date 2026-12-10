@@ -501,8 +501,20 @@ const SegmentPropertiesPanel = ({
             { id: "gentle",     label: "Gentle",       khmer: "ស្រន់",      emoji: "🌸", tag: "soft, gentle, calm" },
             { id: "tender",     label: "Tender",       khmer: "ស្មោះ",      emoji: "🥹", tag: "sincere, heartfelt, warm" },
             { id: "heartbroken",label: "Heartbroken",  khmer: "ខូចចិត្ត",    emoji: "💔", tag: "heartbroken, sorrowful, trembling" },
+            // AI auto-emotion tags (also set automatically during translation)
+            { id: "shouting",   label: "Shouting",     khmer: "ស្រែក",       emoji: "📢", tag: "shouting loudly, furious" },
+            { id: "crying",     label: "Crying",       khmer: "យំ",          emoji: "😭", tag: "crying, sobbing, voice breaking" },
+            { id: "happy",      label: "Happy",        khmer: "សប្បាយ",      emoji: "😊", tag: "happy, joyful, bright" },
+            { id: "laughing",   label: "Laughing",     khmer: "សើច",         emoji: "😂", tag: "laughing, amused" },
+            { id: "worried",    label: "Worried",      khmer: "ព្រួយ",        emoji: "😟", tag: "worried, anxious, concerned" },
+            { id: "fearful",    label: "Fearful",      khmer: "ភ័យខ្លាច",     emoji: "😨", tag: "scared, trembling, fearful" },
+            { id: "commanding", label: "Commanding",   khmer: "បញ្ជា",        emoji: "🫵", tag: "firm, commanding, urgent" },
+            { id: "surprised",  label: "Surprised",    khmer: "ភ្ញាក់ផ្អើល",   emoji: "😲", tag: "surprised, astonished" },
+            { id: "sarcastic",  label: "Sarcastic",    khmer: "ចំអក",        emoji: "😏", tag: "sarcastic, mocking" },
+            { id: "pleading",   label: "Pleading",     khmer: "អង្វរ",        emoji: "🙏", tag: "pleading, desperate, begging" },
           ];
           const currentStyle = String(segment.style || "");
+          const aiStyle = !currentStyle && segment.auto_style ? String(segment.auto_style) : "";
           return (
             <div
               className={`pt-3 border-t ${isDark ? "border-zinc-800" : "border-black/10"}`}
@@ -517,19 +529,22 @@ const SegmentPropertiesPanel = ({
                   Delivery style
                 </label>
                 <span className={`text-[9px] ${isDark ? "text-zinc-500" : "text-zinc-400"}`}>
-                  Gemini voices only
+                  {aiStyle ? <span className={isDark ? "text-amber-400" : "text-amber-600"} data-testid="panel-style-ai-note">🤖 AI: {(STYLES.find(x => x.id === aiStyle) || {}).khmer || aiStyle} · </span> : null}
+                  Gemini · VoxPocket · VoxCPM2
                 </span>
               </div>
               <div className="flex flex-wrap gap-1">
                 {STYLES.map((s) => {
-                  const active = currentStyle === s.id;
+                  // "neutral" = user explicitly turned the AI emotion off → shows as Natural
+                  const active = currentStyle === s.id || (s.id === "" && currentStyle === "neutral");
+                  const aiPick = !!aiStyle && aiStyle === s.id;
                   return (
                     <button
                       key={s.id || "none"}
                       type="button"
-                      onClick={() => onStyleChange && onStyleChange(s.id)}
+                      onClick={() => onStyleChange && onStyleChange(s.id === "" && segment.auto_style ? "neutral" : s.id)}
                       data-testid={`panel-style-${s.id || "natural"}`}
-                      className={`px-2 py-1 rounded-sm border text-[10px] font-medium flex items-center gap-1 transition-colors ${
+                      className={`px-2 py-1 rounded-sm border text-[10px] font-medium flex items-center gap-1 transition-colors ${aiPick ? (isDark ? "!border-amber-500/70 !border-dashed !text-amber-300" : "!border-amber-400 !border-dashed !text-amber-700") : ""} ${
                         active
                           ? isDark
                             ? "bg-purple-500/20 border-purple-500/60 text-purple-300"

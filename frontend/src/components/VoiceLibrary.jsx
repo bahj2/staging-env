@@ -67,6 +67,7 @@ const AddVoicePanel = ({ d, token, onSaved, onClose }) => {
   const [end, setEnd] = useState(10);
   const [cleanMusic, setCleanMusic] = useState(true);
   const [consent, setConsent] = useState(false);
+  const [transcript, setTranscript] = useState("");
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState(0);
   const mediaRef = useRef(null);
@@ -101,6 +102,7 @@ const AddVoicePanel = ({ d, token, onSaved, onClose }) => {
       fd.append("end", String(end));
       fd.append("clean_music", cleanMusic ? "true" : "false");
       fd.append("consent", consent ? "true" : "false");
+      fd.append("transcript", transcript.trim());
       const r = await axios.post(`${API}/voice-library`, fd, {
         headers: { Authorization: `Bearer ${token}` }, timeout: 600000,
         onUploadProgress: (e) => e.total && setProgress(Math.round((e.loaded / e.total) * 100)),
@@ -183,6 +185,12 @@ const AddVoicePanel = ({ d, token, onSaved, onClose }) => {
           <div>
             <label className={lbl}>Source (optional) · ប្រភព</label>
             <input value={source} onChange={(e) => setSource(e.target.value)} placeholder="Where this voice comes from" className={inp} data-testid="voice-source-input" />
+          </div>
+          <div>
+            <label className={lbl}>Exact words spoken in the clip (recommended) · ពាក្យដែលនិយាយក្នុងឃ្លីប</label>
+            <textarea value={transcript} onChange={(e) => setTranscript(e.target.value)} rows={2} data-testid="voice-transcript-input"
+              placeholder="Type exactly what the person says between start and end — VoxPocket clones Khmer voices much better with it"
+              className={`${inp} resize-none`} />
           </div>
           <label className={`flex items-center gap-2 text-xs cursor-pointer ${d ? 'text-zinc-300' : 'text-zinc-700'}`}>
             <input type="checkbox" checked={cleanMusic} onChange={(e) => setCleanMusic(e.target.checked)} data-testid="voice-clean-music" />

@@ -19,6 +19,7 @@ import asyncio
 import io
 import shutil
 import hashlib
+import re
 import time
 
 ROOT_DIR = Path(__file__).parent
@@ -1842,6 +1843,60 @@ def extract_background_audio(video_path: str, project_id: str = None) -> bytes:
         return None
 
 
+def extract_effort_sounds(video_path: str, bg_bytes: bytes, segments: list, total_ms: int):
+    """Keep the ORIGINAL actors' non-verbal sounds (grunts, gasps, breaths, short
+    shouts during fights) that fall BETWEEN dubbed lines. vocals ≈ original −
+    Demucs background; inside every dubbed line the track is muted, and in the
+    gaps only SHORT bursts (≤ 1.2 s) survive so untranslated speech never leaks."""
+    from pydub import AudioSegment as _AS
+    from pydub.silence import detect_nonsilent
+    tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False).name
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", video_path, "-vn", "-ac", "1", "-ar", "24000", tmp],
+                           capture_output=True, timeout=300)
+        if r.returncode != 0:
+            return None
+        orig = _AS.from_file(tmp).set_channels(1).set_frame_rate(24000)
+        bg = _AS.from_file(io.BytesIO(bg_bytes)).set_channels(1).set_frame_rate(24000)
+        n = min(len(orig), len(bg))
+        if n < 1000:
+            return None
+        vocals = orig[:n].overlay(bg[:n].invert_phase())
+        out = _AS.silent(duration=max(total_ms, n), frame_rate=24000)
+        # speech windows of the dubbed lines (+ padding) stay silent
+        wins = sorted((max(0, int((float(sg.get("start", 0) or 0) - 0.25) * 1000)),
+                       int((float(sg.get("end", 0) or 0) + 0.25) * 1000)) for sg in segments
+                      if (sg.get("end", 0) or 0) > (sg.get("start", 0) or 0))
+        gaps, cur = [], 0
+        for a, b in wins:
+            if a > cur:
+                gaps.append((cur, a))
+            cur = max(cur, b)
+        if cur < n:
+            gaps.append((cur, n))
+        thresh = max(-50.0, (vocals.dBFS if vocals.dBFS != float("-inf") else -60) - 6)
+        kept = 0
+        for a, b in gaps:
+            if b - a < 150:
+                continue
+            chunk = vocals[a:b]
+            for s_ms, e_ms in detect_nonsilent(chunk, min_silence_len=120, silence_thresh=thresh, seek_step=10):
+                if 60 <= e_ms - s_ms <= 1200:
+                    piece = chunk[max(0, s_ms - 40):e_ms + 60].fade_in(30).fade_out(60)
+                    out = out.overlay(piece - 3, position=a + max(0, s_ms - 40))
+                    kept += 1
+        logger.info(f"Effort sounds: kept {kept} short original vocal bursts between lines")
+        return out if kept else None
+    except Exception as e:
+        logger.warning(f"Effort sounds skipped: {e}")
+        return None
+    finally:
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+
+
 def mix_with_background(dubbed_audio: 'AudioSegment', bg_audio_bytes: bytes, bg_volume: int = -12,
                         duck_segments=None, duck_db: int = -12, duck_fade_ms: int = 120) -> 'AudioSegment':
     """Mix dubbed TTS audio with background audio (original music/sfx).
@@ -2132,6 +2187,7 @@ class ProjectUpdate(BaseModel):
     segments: Optional[List[dict]] = None
     actors: Optional[List[dict]] = None
     num_speakers: Optional[int] = Field(default=None, ge=0, le=20)  # 0 = auto-detect
+    keep_efforts: Optional[bool] = None  # keep original grunts/breaths between lines (default on)
 
 class TranslateRequest(BaseModel):
     chinese_text: str
@@ -2915,12 +2971,29 @@ _SEGMENT_STYLE_TAGS = {
     "gentle":    "soft, gentle, calm",                   # ស្រន់
     "tender":    "sincere, heartfelt, warm",             # ស្មោះ
     "heartbroken": "heartbroken, sorrowful, trembling",  # ខូចចិត្ត
+    # AI auto-emotion tags (set during translation as seg["auto_style"])
+    "shouting":  "shouting loudly, furious",
+    "crying":    "crying, sobbing, voice breaking",
+    "happy":     "happy, joyful, bright",
+    "laughing":  "laughing, amused",
+    "worried":   "worried, anxious, concerned",
+    "fearful":   "scared, trembling, fearful",
+    "commanding": "firm, commanding, urgent",
+    "surprised": "surprised, astonished",
+    "sarcastic": "sarcastic, mocking",
+    "pleading":  "pleading, desperate, begging",
 }
+
+# Emotions the translator may tag per line ("neutral" = no tag).
+AUTO_EMOTIONS = ["neutral", "angry", "shouting", "sad", "crying", "happy", "laughing", "worried",
+                 "fearful", "commanding", "whisper", "romantic", "gentle", "surprised", "sarcastic",
+                 "pleading", "excited", "heartbroken"]
 
 
 def _style_tag_for_segment(seg: dict) -> str:
     """Return Gemini audio-tag string for a segment's delivery style, or empty string."""
-    sid = (seg or {}).get("style")
+    # user's manual style wins; otherwise the AI-detected emotion of the line
+    sid = (seg or {}).get("style") or (seg or {}).get("auto_style")
     if not sid:
         return ""
     return _SEGMENT_STYLE_TAGS.get(sid, "")
@@ -3606,7 +3679,9 @@ async def translate_segments(project_id: str, target_language: str = Query("km")
                 api_key=EMERGENT_LLM_KEY,
                 session_id=f"translate_seg_{project_id}_{uuid.uuid4().hex[:6]}",
                 system_message=f"""You are a {source_lang_name} to {target_lang_name} translator. Translate each numbered {source_lang_name} line to {target_lang_name}.
-Return translations in exact same format: number followed by {target_lang_name} translation.
+Return translations in exact same format: number, colon, the speaker's EMOTION for that line in square brackets, then the {target_lang_name} translation.
+Example: "3: [angry] ...translation...". EMOTION must be one of: {", ".join(AUTO_EMOTIONS)}.
+Judge the emotion from the line's words and the surrounding conversation (this is a TV drama). Use "neutral" when unsure.
 Only output translations, nothing else.{build_translation_glossary(project.get("actors", [])) if target_language == "km" else ""}"""
             )
             # Gemini 3.1 Pro — best for Khmer/Asian languages, cheaper than GPT
@@ -3620,7 +3695,16 @@ Only output translations, nothing else.{build_translation_glossary(project.get("
                         idx_str, trans = line.split(":", 1)
                         idx = int(idx_str.strip())
                         if idx < len(chunk):
-                            segments[chunk_start + idx]["translated"] = trans.strip()
+                            trans = trans.strip()
+                            emo = None
+                            m_emo = re.match(r"^\[\s*([a-zA-Z_]+)\s*\]\s*(.*)$", trans)
+                            if m_emo:
+                                emo, trans = m_emo.group(1).lower(), m_emo.group(2).strip()
+                            segments[chunk_start + idx]["translated"] = trans
+                            if emo and emo != "neutral" and emo in _SEGMENT_STYLE_TAGS:
+                                segments[chunk_start + idx]["auto_style"] = emo
+                            else:
+                                segments[chunk_start + idx].pop("auto_style", None)
                     except (ValueError, IndexError):
                         pass
             queue_status[project_id]["progress"] = chunk_end
@@ -4682,11 +4766,14 @@ async def regenerate_segment_audio(project_id: str, segment_idx: int, speed: int
             # actor's voice without the user uploading anything manually.
             if not vox_ref_path:
                 vox_ref_path = await ensure_actor_voxcpm_reference(project, actor, segments)
+            line_ref, line_text = await line_emotion_reference(project, seg, vox_ref_path)
             audio_bytes = await synthesize_voxcpm(
                 text=seg["translated"],
                 control_instruction=vox_instruction,
-                reference_audio_path=vox_ref_path,
+                reference_audio_path=line_ref,
                 cfg_value=float(actor.get("voxcpm_cfg", 2.0)),
+                reference_text=line_text,
+                style_tag=voxpocket_style_for(actor, seg),
             )
             audio_seg = AudioSegment.from_file(io.BytesIO(audio_bytes))
             audio_seg = normalize_tts_loudness(audio_seg)
@@ -5391,11 +5478,14 @@ async def _generate_audio_sync(project_id, project, segments, speed, user, bg_vo
                     vox_ref_path = await ensure_actor_voxcpm_reference(project, actor_obj, segments)
                 vox_cfg = float(ov_voxcpm_cfg) if ov_voxcpm_cfg is not None else float(actor_obj.get("voxcpm_cfg", 2.0))
                 try:
+                    line_ref, line_text = await line_emotion_reference(project, seg, vox_ref_path)
                     audio_bytes = await synthesize_voxcpm(
                         text=seg["translated"],
                         control_instruction=vox_instruction,
-                        reference_audio_path=vox_ref_path,
+                        reference_audio_path=line_ref,
                         cfg_value=vox_cfg,
+                        reference_text=line_text,
+                        style_tag=voxpocket_style_for(actor_obj, seg),
                     )
                     audio_seg = AudioSegment.from_file(io.BytesIO(audio_bytes))
                     audio_seg = normalize_tts_loudness(audio_seg)
@@ -5701,6 +5791,10 @@ async def _generate_audio_sync(project_id, project, segments, speed, user, bg_vo
                 bg_bytes = await asyncio.get_event_loop().run_in_executor(
                     None, _ctx_run(lambda: extract_background_audio(tmp_video, project_id=project_id))
                 )
+                effort_track = None
+                if bg_bytes and project.get("keep_efforts", True):
+                    effort_track = await asyncio.get_event_loop().run_in_executor(
+                        None, _ctx_run(lambda: extract_effort_sounds(tmp_video, bg_bytes, segments, len(combined))))
                 os.unlink(tmp_video)
                 if bg_bytes:
                     # Convert bg_volume (0-100%) to dB reduction
@@ -5719,6 +5813,9 @@ async def _generate_audio_sync(project_id, project, segments, speed, user, bg_vo
                     combined = mix_with_background(combined, bg_bytes, bg_volume=db_reduction,
                                                    duck_segments=duck_ranges, duck_db=-12)
                     logger.info("Background music mixed successfully")
+                    if effort_track is not None:
+                        combined = combined.overlay(effort_track.set_frame_rate(combined.frame_rate).set_channels(combined.channels))
+                        logger.info("Original effort sounds (grunts/breaths) mixed in")
             except Exception as e:
                 logger.warning(f"Background audio extraction/mixing failed, continuing without: {e}")
 
@@ -6635,6 +6732,61 @@ async def synthesize_kiri_clone(text: str, voice_clone_id: int, jwt: str) -> byt
 
 # ── VoxCPM2 TTS (Free, Open Source, 30 Languages) ──
 
+def voxpocket_style_for(actor: dict, seg: dict) -> str:
+    """Short emotion tag for VoxPocket "(style)" — per-line (manual or AI) first,
+    then the actor mood. Never the long voice description."""
+    tag = _style_tag_for_segment(seg or {})
+    if not tag:
+        mood = ((actor or {}).get("mood") or "").strip().lower()
+        tag = _ACTOR_MOOD_TAGS.get(mood, "") if mood else ""
+    return f"{tag} tone" if tag else ""
+
+
+async def line_emotion_reference(project: dict, seg: dict, vox_ref_path: str):
+    """EMOTION TRANSFER for actors on 'Auto from source video': use the ORIGINAL
+    actor's audio of THIS line (music removed) as the clone reference, so the
+    Khmer line copies its anger / tears / laughter. Returns (ref_path, ref_text);
+    falls back to (vox_ref_path, None) for library/custom voices or short lines."""
+    try:
+        if not vox_ref_path or not os.path.basename(vox_ref_path).startswith("voxcpm_auto_ref_"):
+            return vox_ref_path, None
+        st, en = float(seg.get("start") or 0), float(seg.get("end") or 0)
+        text = (seg.get("original") or "").strip()
+        if en - st < 2.5 or not text or not project.get("original_file_path"):
+            return vox_ref_path, None
+        st, en = max(0.0, st - 0.1), min(en + 0.1, st + 12.0)
+        key = hashlib.sha1(f"{project.get('project_id')}:{st:.2f}:{en:.2f}:{text}".encode()).hexdigest()[:12]
+        rel = f"voxcpm_line_ref_{project.get('project_id', 'x')}_{key}.wav"
+        out = os.path.join(str(LOCAL_STORAGE_DIR), rel)
+        if os.path.exists(out) and os.path.getsize(out) > 2000:
+            return out, text
+        src = os.path.join(str(LOCAL_STORAGE_DIR), project["original_file_path"])
+        if not os.path.exists(src):
+            return vox_ref_path, None
+        tmp = tempfile.mkdtemp(prefix="lineref_")
+        try:
+            cut = os.path.join(tmp, "cut.wav")
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{st:.3f}", "-i", src, "-t", f"{en - st:.3f}",
+                                "-vn", "-ac", "2", "-ar", "44100", cut], capture_output=True, timeout=60)
+            if r.returncode != 0 or not os.path.exists(cut):
+                return vox_ref_path, None
+            loop = asyncio.get_event_loop()
+            voc = await loop.run_in_executor(None, _ctx_run(lambda: extract_vocals_for_transcription(cut)))
+            work = voc if voc and os.path.exists(voc) else cut
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", work, "-ac", "1", "-ar", "16000",
+                                "-af", "highpass=f=70,lowpass=f=8000,loudnorm=I=-23:LRA=7:TP=-2", out],
+                               capture_output=True, timeout=60)
+            if r.returncode != 0 or not os.path.exists(out):
+                return vox_ref_path, None
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        logger.info(f"Emotion transfer: per-line reference {en - st:.1f}s for: {text[:40]}")
+        return out, text
+    except Exception as e:
+        logger.warning(f"Emotion transfer skipped ({str(e)[:120]})")
+        return vox_ref_path, None
+
+
 async def ensure_actor_voxcpm_reference(project: dict, actor: dict, segments: list, min_dur: float = 6.0, max_dur: float = 15.0, persist: bool = True) -> str | None:
     """Make sure the actor has a VoxCPM reference audio clip.
 
@@ -6840,8 +6992,15 @@ async def _reference_transcript(ref_path: str) -> str:
         with open(ref_path, "rb") as f:
             r = await stt.transcribe(file=f, model="whisper-1", response_format="json")
         text = (getattr(r, "text", None) or (r.get("text") if isinstance(r, dict) else "") or "").strip()
-        if is_whisper_hallucination(text):
+        if is_whisper_hallucination(text) or "\ufffd" in text or any("\u0e00" <= c <= "\u0eff" for c in text):
+            # Whisper often writes Khmer audio in Thai/Lao script — that text is wrong
             text = ""
+        elif _is_khmer_text(text):
+            # Whisper is weak on Khmer: a transcript far too short for the clip is wrong
+            secs = max(0.0, (st.st_size - 44) / 32000.0)
+            if secs > 0 and len(text.replace(" ", "")) < 3.0 * secs:
+                logger.info(f"VoxPocket: Khmer transcript looks wrong ({len(text)} chars for {secs:.1f}s) — ignoring")
+                text = ""
     except Exception as e:
         logger.warning(f"VoxPocket: reference transcript failed ({str(e)[:120]})")
         return ""
@@ -6853,8 +7012,18 @@ async def _reference_transcript(ref_path: str) -> str:
     return text
 
 
+async def _cache_ref_transcript(ref_path: str, text: str):
+    """Store the user-typed exact words of a reference clip (best for VoxPocket)."""
+    st = os.stat(ref_path)
+    key = hashlib.sha1(f"{os.path.abspath(ref_path)}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()
+    await db.ref_transcripts.update_one(
+        {"key": key},
+        {"$set": {"key": key, "text": text.strip(), "path": ref_path, "manual": True,
+                  "created_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+
+
 async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audio_path: str = None,
-                                      cfg_value: float = 2.0):
+                                      cfg_value: float = 2.0, reference_text: str = None):
     """Khmer TTS / voice clone on the user's Colab GPU (/voxpocket). Returns WAV
     bytes, or None when VoxPocket is unavailable (caller falls back to VoxCPM2)."""
     global _voxpocket_down_until
@@ -6865,7 +7034,7 @@ async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audi
     if not _gpu_url:
         return None
     has_ref = bool(reference_audio_path and os.path.exists(reference_audio_path))
-    prompt_text = await _reference_transcript(reference_audio_path) if has_ref else ""
+    prompt_text = (reference_text or "").strip() or (await _reference_transcript(reference_audio_path) if has_ref else "")
     if has_ref and not prompt_text:
         logger.info("VoxPocket skipped: no transcript for the reference clip — using VoxCPM2")
         return None
@@ -6894,6 +7063,15 @@ async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audi
         _voxpocket_down_until = _time.time() + 60
         return None
     if r.status_code == 200 and r.content[:4] == b"RIFF" and len(r.content) > 1000:
+        try:
+            _a = AudioSegment.from_file(io.BytesIO(r.content))
+            _expected = max(1.5, len(text.replace(" ", "")) / 8.0)   # Khmer ≈ 8–14 chars/s
+            if len(_a) / 1000.0 > 3 * _expected + 3:
+                logger.info(f"VoxPocket output too long ({len(_a)/1000:.1f}s for ~{_expected:.1f}s of text) — "
+                            f"bad reference text? using VoxCPM2")
+                return None
+        except Exception:
+            pass
         logger.info(f"VoxPocket (Colab GPU, {r.headers.get('X-Voxidub-Seconds', '?')}s, clone={has_ref}) "
                     f"generated {len(r.content)} bytes for: {text[:50]}...")
         return r.content
@@ -6903,7 +7081,8 @@ async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audi
     return None
 
 
-async def synthesize_voxcpm(text: str, control_instruction: str = "", reference_audio_path: str = None, cfg_value: float = 2.0) -> bytes:
+async def synthesize_voxcpm(text: str, control_instruction: str = "", reference_audio_path: str = None, cfg_value: float = 2.0,
+                            reference_text: str = None, style_tag: str = None) -> bytes:
     """Generate speech using VoxCPM2.
     0) KHMER text: VoxPocket on the user's Colab GPU first (see _synthesize_voxpocket_colab).
     1) PRIMARY: openbmb/VoxCPM-Demo HuggingFace Space (cached client, fast retries;
@@ -6912,7 +7091,8 @@ async def synthesize_voxcpm(text: str, control_instruction: str = "", reference_
        still serves it (the current notebook does NOT ship VoxCPM2; a 404 is skipped fast).
     Returns audio bytes (WAV/MP3)."""
     if _is_khmer_text(text):
-        vp = await _synthesize_voxpocket_colab(text, control_instruction, reference_audio_path, cfg_value)
+        vp = await _synthesize_voxpocket_colab(text, control_instruction if style_tag is None else style_tag,
+                                               reference_audio_path, cfg_value, reference_text=reference_text)
         if vp:
             return vp
     from gradio_client import handle_file
@@ -6932,8 +7112,8 @@ async def synthesize_voxcpm(text: str, control_instruction: str = "", reference_
                         text_input=text,
                         control_instruction=control_instruction or "",
                         reference_wav_path_input=ref_input,
-                        use_prompt_text=False,
-                        prompt_text_input="",
+                        use_prompt_text=bool(reference_text and has_ref),
+                        prompt_text_input=(reference_text or "") if has_ref else "",
                         cfg_value_input=cfg_value,
                         do_normalize=False,
                         denoise=dn,
@@ -7181,6 +7361,7 @@ async def add_voice_library(
     end: float = Form(0.0),
     clean_music: bool = Form(True),
     consent: str = Form("false"),
+    transcript: str = Form(""),
     authorization: str = Header(None),
 ):
     """Add a voice from an uploaded audio/video file (cut start→end, max 20 s)."""
@@ -7206,7 +7387,14 @@ async def add_voice_library(
             None, _ctx_run(lambda: _process_library_clip(src, float(start or 0), float(end or 0), bool(clean_music))))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    return await _save_library_voice(user, data, dur, name, gender, category, source)
+    saved = await _save_library_voice(user, data, dur, name, gender, category, source)
+    if (transcript or "").strip():
+        try:
+            await _cache_ref_transcript(os.path.join(str(LOCAL_STORAGE_DIR), saved["audio_path"]), transcript[:500])
+            await db.voice_library.update_one({"voice_id": saved["voice_id"]}, {"$set": {"transcript": transcript.strip()[:500]}})
+        except Exception as e:
+            logger.warning(f"Voice library transcript not saved: {e}")
+    return saved
 
 
 class VoiceFromActorRequest(BaseModel):
@@ -8072,6 +8260,12 @@ async def _media_cleanup_sweep(retention_hours: float, user_id: str = None) -> i
                     shutil.rmtree(proj_dir)
                 except Exception:
                     pass
+            # Per-line emotion reference clips (voxcpm_line_ref_{project_id}_*.wav)
+            try:
+                for _lr in LOCAL_STORAGE_DIR.glob(f"voxcpm_line_ref_{proj.get('project_id', '')}_*.wav"):
+                    _lr.unlink(missing_ok=True)
+            except Exception:
+                pass
             if gcs_on:
                 # Media still available from the cloud — NOT expired; just mark
                 # the local cache as evicted so we don't re-sweep it every pass.

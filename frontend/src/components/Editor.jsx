@@ -2516,6 +2516,46 @@ const Editor = () => {
               </label>
             )}
 
+            {/* Keep original effort sounds (grunts, gasps, breaths) between lines */}
+            {project?.file_type === 'video' && bgVolume > 0 && (() => {
+              const keep = project?.keep_efforts !== false;
+              return (
+                <label
+                  htmlFor="keep-efforts-toggle"
+                  className={`flex items-start gap-2 cursor-pointer p-2 rounded-sm border transition-colors ${
+                    keep
+                      ? (d ? 'bg-amber-500/10 border-amber-500/40' : 'bg-amber-50 border-amber-200')
+                      : (d ? 'bg-zinc-900 border-zinc-800' : 'bg-white border-black/10')
+                  }`}
+                  data-testid="keep-efforts-row"
+                >
+                  <input
+                    id="keep-efforts-toggle"
+                    type="checkbox"
+                    checked={keep}
+                    onChange={async (e) => {
+                      const val = e.target.checked;
+                      setProject(p => (p ? { ...p, keep_efforts: val } : p));
+                      try {
+                        await axios.patch(`${API}/projects/${projectId}`, { keep_efforts: val }, { headers: { Authorization: `Bearer ${token}` } });
+                      } catch { toast.error("Could not save setting"); }
+                    }}
+                    data-testid="keep-efforts-toggle"
+                    className="w-3.5 h-3.5 mt-0.5 rounded border-black/10 text-amber-500 focus:ring-amber-500/30 shrink-0"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className={`text-[11px] font-semibold ${keep ? (d?'text-amber-300':'text-amber-700') : (d?'text-zinc-300':'text-zinc-700')}`}>
+                      Keep original effort sounds {keep ? 'ON' : 'OFF'} · សំឡេងហឺត/ដកដង្ហើម
+                    </div>
+                    <p className={`text-[9px] mt-0.5 ${d?'text-zinc-500':'text-zinc-500'}`}>
+                      Keeps the actors{"'"} short grunts, gasps and breaths between lines (fights feel alive). Applies on next Generate.
+                    </p>
+                  </div>
+                </label>
+              );
+            })()}
+
+
             {/* Studio Polish — professional mastering pass on final dubbed audio */}
             <label
               htmlFor="studio-polish-toggle"
