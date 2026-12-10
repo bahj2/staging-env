@@ -18,6 +18,7 @@ import json
 import asyncio
 import io
 import shutil
+import hashlib
 import time
 
 ROOT_DIR = Path(__file__).parent
@@ -1044,7 +1045,7 @@ def _diarize_turns_colab(audio_path: str):
             data = r.json()
             turns = [(float(t["start"]), float(t["end"]), str(t["speaker"])) for t in data.get("turns", [])]
             if turns:
-                logger.info(f"pyannote diarization (Colab GPU, mode={data.get('mode', 'regular')}, num_speakers={_n_spk or 'auto'}): {len(turns)} turns in {_t.time()-t0:.1f}s wall, {data.get('seconds','?')}s GPU")
+                logger.info(f"Diarization (Colab GPU, engine={data.get('engine', 'pyannote')}, mode={data.get('mode', 'regular')}, num_speakers={_n_spk or 'auto'}): {len(turns)} turns, {data.get('speakers', '?')} speakers in {_t.time()-t0:.1f}s wall, {data.get('seconds','?')}s GPU {('— ' + data['note']) if data.get('note') else ''}")
                 return turns
             logger.info("Colab /diarize returned 0 turns — using local pyannote")
         else:
@@ -6802,13 +6803,118 @@ def _get_voxcpm_hf_client(fresh: bool = False):
     return _voxcpm_hf_client
 
 
+# ── VoxPocket (Khmer voice clone, runs on the user's Colab GPU) ──
+# Khmer lines go to the notebook's /voxpocket endpoint FIRST; VoxCPM2 (HF demo)
+# is only the fallback. VoxPocket needs the exact words spoken in the reference
+# clip (prompt_text) — we Whisper each reference once and cache it in Mongo.
+_voxpocket_lock = asyncio.Lock()   # one GPU generation at a time (avoids VRAM spikes)
+_voxpocket_down_until = 0.0        # skip Colab briefly after a "not loaded"/offline answer
+
+
+
+_KM_PUNCT = set(".,!?\u17d4\u17d5-\u2026\"'()")
+
+
+def _is_khmer_text(text: str) -> bool:
+    chars = [c for c in (text or "") if not c.isspace() and c not in _KM_PUNCT]
+    if not chars:
+        return False
+    km = sum(1 for c in chars if "\u1780" <= c <= "\u17ff" or "\u19e0" <= c <= "\u19ff")
+    return km / len(chars) >= 0.3
+
+
+async def _reference_transcript(ref_path: str) -> str:
+    """Exact words spoken in a reference clip (Whisper), cached per file."""
+    try:
+        st = os.stat(ref_path)
+        key = hashlib.sha1(f"{os.path.abspath(ref_path)}:{st.st_size}:{int(st.st_mtime)}".encode()).hexdigest()
+    except Exception:
+        return ""
+    cached = await db.ref_transcripts.find_one({"key": key}, {"_id": 0})
+    if cached is not None:
+        return cached.get("text", "")
+    text = ""
+    try:
+        from emergentintegrations.llm.openai import OpenAISpeechToText
+        stt = OpenAISpeechToText(api_key=EMERGENT_LLM_KEY)
+        with open(ref_path, "rb") as f:
+            r = await stt.transcribe(file=f, model="whisper-1", response_format="json")
+        text = (getattr(r, "text", None) or (r.get("text") if isinstance(r, dict) else "") or "").strip()
+        if is_whisper_hallucination(text):
+            text = ""
+    except Exception as e:
+        logger.warning(f"VoxPocket: reference transcript failed ({str(e)[:120]})")
+        return ""
+    await db.ref_transcripts.update_one(
+        {"key": key},
+        {"$set": {"key": key, "text": text, "path": ref_path, "created_at": datetime.now(timezone.utc).isoformat()}},
+        upsert=True)
+    logger.info(f"VoxPocket: reference transcript cached ({len(text)} chars): {text[:60]}")
+    return text
+
+
+async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audio_path: str = None,
+                                      cfg_value: float = 2.0):
+    """Khmer TTS / voice clone on the user's Colab GPU (/voxpocket). Returns WAV
+    bytes, or None when VoxPocket is unavailable (caller falls back to VoxCPM2)."""
+    global _voxpocket_down_until
+    import time as _time
+    if _time.time() < _voxpocket_down_until:
+        return None
+    _gpu_url, _gpu_secret = _resolve_colab()
+    if not _gpu_url:
+        return None
+    has_ref = bool(reference_audio_path and os.path.exists(reference_audio_path))
+    prompt_text = await _reference_transcript(reference_audio_path) if has_ref else ""
+    if has_ref and not prompt_text:
+        logger.info("VoxPocket skipped: no transcript for the reference clip — using VoxCPM2")
+        return None
+    import requests as _rq
+    loop = asyncio.get_event_loop()
+
+    def _call():
+        headers = {"ngrok-skip-browser-warning": "1"}
+        if _gpu_secret:
+            headers["X-Voxidub-Secret"] = _gpu_secret
+        data = {"text": text, "prompt_text": prompt_text, "style": style or "",
+                "cfg_value": str(cfg_value or 2.0), "steps": "10"}
+        fh = open(reference_audio_path, "rb") if has_ref else None
+        files = {"reference": (os.path.basename(reference_audio_path), fh, "audio/wav")} if fh else None
+        try:
+            return _rq.post(f"{_gpu_url}/voxpocket", data=data, files=files, headers=headers, timeout=300)
+        finally:
+            if fh is not None:
+                fh.close()
+
+    try:
+        async with _voxpocket_lock:
+            r = await loop.run_in_executor(None, _call)
+    except Exception as e:
+        logger.info(f"VoxPocket (Colab) unreachable ({str(e)[:120]}) — using VoxCPM2")
+        _voxpocket_down_until = _time.time() + 60
+        return None
+    if r.status_code == 200 and r.content[:4] == b"RIFF" and len(r.content) > 1000:
+        logger.info(f"VoxPocket (Colab GPU, {r.headers.get('X-Voxidub-Seconds', '?')}s, clone={has_ref}) "
+                    f"generated {len(r.content)} bytes for: {text[:50]}...")
+        return r.content
+    if r.status_code in (404, 503):
+        _voxpocket_down_until = _time.time() + 120   # notebook without VoxPocket / model not loaded
+    logger.info(f"VoxPocket (Colab) failed HTTP {r.status_code}: {r.text[:150]} — using VoxCPM2")
+    return None
+
+
 async def synthesize_voxcpm(text: str, control_instruction: str = "", reference_audio_path: str = None, cfg_value: float = 2.0) -> bytes:
     """Generate speech using VoxCPM2.
+    0) KHMER text: VoxPocket on the user's Colab GPU first (see _synthesize_voxpocket_colab).
     1) PRIMARY: openbmb/VoxCPM-Demo HuggingFace Space (cached client, fast retries;
        quota / queue-full errors skip straight to the backup).
     2) BACKUP: the user's own Colab GPU /voxcpm endpoint — only if their notebook
        still serves it (the current notebook does NOT ship VoxCPM2; a 404 is skipped fast).
     Returns audio bytes (WAV/MP3)."""
+    if _is_khmer_text(text):
+        vp = await _synthesize_voxpocket_colab(text, control_instruction, reference_audio_path, cfg_value)
+        if vp:
+            return vp
     from gradio_client import handle_file
     loop = asyncio.get_event_loop()
     has_ref = bool(reference_audio_path and os.path.exists(reference_audio_path))

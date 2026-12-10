@@ -369,7 +369,7 @@ const VoicePickerModal = ({ open, onClose, onSelect, actorGender, actorName, tar
           <div className={`px-5 py-3 border-b ${d ? 'border-zinc-700' : 'border-black/10'}`}>
             <div className="flex items-center justify-between">
               <p className={`text-[10px] ${d ? 'text-zinc-500' : 'text-zinc-400'}`}>
-                VoxCPM2 — Voice cloning + 30 languages
+                VoxCPM2 — Voice cloning + 30 languages · <span className={d ? 'text-emerald-400' : 'text-emerald-700'}>Khmer lines use VoxPocket on your GPU first</span>
               </p>
               <span className={`text-[10px] font-bold px-2 py-0.5 rounded-sm ${d ? 'bg-teal-900/40 text-teal-400' : 'bg-teal-50 text-teal-700'}`}>
                 Clone Voice
