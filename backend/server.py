@@ -7,7 +7,9 @@ import os
 import logging
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
-from typing import List, Optional
+from typing import List, Optional, TYPE_CHECKING
+if TYPE_CHECKING:
+    from pydub import AudioSegment
 import uuid
 from datetime import datetime, timezone, timedelta
 import httpx
@@ -781,7 +783,7 @@ def detect_speakers_audio(audio_path: str, segments: list) -> list:
                 pitches.append(f0)
             else:
                 pitches.append(None)
-        except:
+        except Exception:
             pitches.append(None)
 
     # Cluster valid embeddings
@@ -1814,7 +1816,7 @@ def extract_background_audio(video_path: str, project_id: str = None) -> bytes:
         # Cleanup
         for p in [full_audio, temp_stereo, bg_audio]:
             try: os.unlink(p)
-            except: pass
+            except Exception: pass
         
         # Free memory
         del model, wav, final_no_vocals, all_no_vocals
@@ -1827,7 +1829,7 @@ def extract_background_audio(video_path: str, project_id: str = None) -> bytes:
     except Exception as e:
         logger.warning(f"Demucs AI failed: {e}")
         try: os.unlink(full_audio)
-        except: pass
+        except Exception: pass
     
     # Fallback: return full audio (with voice) if Demucs fails
     logger.warning("Demucs failed, falling back to full audio")
@@ -2361,7 +2363,7 @@ def generate_mms_tts(text: str, output_path: str, speed: float = 1.0, female: bo
         cmd = ["ffmpeg", "-y", "-i", temp_path, "-af", filter_str, output_path]
         subprocess.run(cmd, capture_output=True, text=True)
         try: os.unlink(temp_path)
-        except: pass
+        except Exception: pass
     else:
         wavfile.write(output_path, rate=sr, data=audio)
     return True
@@ -5185,7 +5187,7 @@ async def extract_background_endpoint(project_id: str, authorization: str = Head
                 None, _ctx_run(lambda: extract_background_audio(tmp_video, project_id=project_id))
             )
             try: os.unlink(tmp_video)
-            except: pass
+            except Exception: pass
             
             if bg_bytes:
                 bg_filename = f"bg_audio_{project_id}_{uuid.uuid4().hex[:6]}.wav"
@@ -5650,7 +5652,7 @@ async def _generate_audio_sync(project_id, project, segments, speed, user, bg_vo
                     logger.warning(f"MMS TTS failed: {e}, falling back to Edge TTS")
                     if os.path.exists(tts_path):
                         try: os.unlink(tts_path)
-                        except: pass
+                        except Exception: pass
                     voice_id = None  # Reset so Edge TTS uses default voice
             
             # Edge TTS — segment override wins, else actor gender-based default
@@ -7064,7 +7066,7 @@ async def _synthesize_voxpocket_colab(text: str, style: str = "", reference_audi
         return None
     if r.status_code == 200 and r.content[:4] == b"RIFF" and len(r.content) > 1000:
         try:
-            _a = AudioSegment.from_file(io.BytesIO(r.content))
+            from pydub import AudioSegment as _PAS; _a = _PAS.from_file(io.BytesIO(r.content))
             _expected = max(1.5, len(text.replace(" ", "")) / 8.0)   # Khmer ≈ 8–14 chars/s
             if len(_a) / 1000.0 > 3 * _expected + 3:
                 logger.info(f"VoxPocket output too long ({len(_a)/1000:.1f}s for ~{_expected:.1f}s of text) — "
@@ -7846,7 +7848,7 @@ Return ONLY a JSON array: [{{"start": 10.0, "end": 40.0, "reason": "..."}}]""")
             start_i = result.index("[")
             end_i = result.rindex("]") + 1
             clips_data = json.loads(result[start_i:end_i])
-        except:
+        except Exception:
             # Fallback: evenly spaced clips
             step = duration / (clip_count + 1)
             clips_data = [{"start": round(step * (i+1) - clip_duration/2, 1), "end": round(step * (i+1) + clip_duration/2, 1)} for i in range(clip_count)]
